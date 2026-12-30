@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build"
+SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+BT="$SDK/build-tools/36.0.0"
+
+ENGINE="${APKSIM_ENGINE:-$HOME/.android/cli/packs/1.1.17205650/apksim/lib/apksim/host/bin/apksim_engine}"
+
+usage() {
+    cat <<EOF
+Usage:
+  $(basename "$0") run   <app.apk> [package] [instance] [-- extra droidsim-run flags...]
+  $(basename "$0") smoke <app.apk> [package] [instance]
+
+  run    Interactive: opens a host window, app stays running, stubs active.
+         Extra flags after -- are appended to droidsim run (e.g. --activity=...).
+
+  smoke  Headless one-shot for CI: --headless --exit-after-launch --timeout=15
+EOF
+    exit 1
+}
+
+if [[ $# -lt 2 ]]; then
+    usage
+fi
+
+MODE="$1"
+case "$MODE" in
+    run|smoke) ;;
+    *) usage ;;
+esac
+
+APK="$2"
+BUNDLE_ID=$(aapt2 dump packagename "$2")
+BASE_CONF="${APKSIM_BASE_CONF:-$HOME/.apksim/run/$BUNDLE_ID/launcher.conf}"
+
+if [[ ! -d "$(dirname "$BASE_CONF")" ]]; then
+  echo "Creating base configuration directory for $BUNDLE_ID"
+  android apksim -- $APK --headless --exit-after-launch >/dev/null 2>&1 
+fi
+
+PKG="${3:-}"
+INSTANCE="${4:-}"
+shift $(( $# > 4 ? 4 : $# )) || true
+
+# Remaining args: optional "--" then extra droidsim run flags
+EXTRA_RUN_FLAGS=()
+if [[ $# -gt 0 && "$1" == "--" ]]; then
+    shift
+fi
+EXTRA_RUN_FLAGS=("$@")
+
+# Defaults per mode
+if [[ "$MODE" == "smoke" ]]; then
+    INSTANCE="${INSTANCE:-shim-default}"
+    EXTRA_RUN_FLAGS=(--headless --exit-after-launch --timeout=15)
+else
+    INSTANCE="${INSTANCE:-shim-live}"
+    # Interactive: open host window unless caller already chose headless/window
+    has_window=0
+    has_headless=0
+    for f in "${EXTRA_RUN_FLAGS[@]:-}"; do
+        [[ "$f" == "--window" ]] && has_window=1
+        [[ "$f" == "--headless" ]] && has_headless=1
+    done
+    if [[ $has_window -eq 0 && $has_headless -eq 0 ]]; then
+        EXTRA_RUN_FLAGS+=(--window)
+    fi
+fi
+
+if [[ ! -f "$APK" ]]; then
+    echo "APK not found: $APK" >&2
+    exit 1
+fi
+# apksim pm requires absolute APK paths
+APK="$(cd "$(dirname "$APK")" && pwd)/$(basename "$APK")"
+if [[ ! -f "$BASE_CONF" ]]; then
+    echo "Base launcher.conf not found: $BASE_CONF" >&2
+    exit 1
+fi
+if [[ ! -f "$BUILD_DIR/shim-core.jar" || ! -f "$BUILD_DIR/stubs.jar" || ! -f "$BUILD_DIR/apksim-stubs.json" ]]; then
+    echo "Build artifacts missing in $BUILD_DIR. Run scripts/build.sh first." >&2
+    exit 1
+fi
+
+if [[ -z "$PKG" ]]; then
+    if [[ -x "$BT/aapt2" ]]; then
+        PKG="$("$BT/aapt2" dump packagename "$APK")"
+    else
+        echo "Package name omitted and aapt2 not found at $BT/aapt2" >&2
+        exit 1
+    fi
+fi
+
+RUN_DIR="$BUILD_DIR/run/$INSTANCE"
+mkdir -p "$RUN_DIR"
+CONF="$RUN_DIR/launcher.conf"
+
+# Copy base launcher.conf and override instance name.
+# macOS sed does not support \s — use [[:space:]].
+if grep -qE '^[[:space:]]*instance[[:space:]]*=' "$BASE_CONF"; then
+    sed -E "s|^[[:space:]]*instance[[:space:]]*=.*|instance = ${INSTANCE}|" "$BASE_CONF" > "$CONF"
+else
+    cp "$BASE_CONF" "$CONF"
+    printf '\ninstance = %s\n' "$INSTANCE" >> "$CONF"
+fi
+
+# Resolve original droidsim-bootstrap.jar (expanding var.SYSROOT if present).
+SYSROOT_VAL="$(grep -E '^[[:space:]]*var\.SYSROOT[[:space:]]*=' "$BASE_CONF" | head -n1 | sed -E 's|^[[:space:]]*var\.SYSROOT[[:space:]]*=[[:space:]]*||' | tr -d '"' | tr -d "'" || true)"
+ORIG_JAR="$(grep -E '^[[:space:]]*classpath[[:space:]]*=' "$BASE_CONF" | head -n1 | sed -E 's|^[[:space:]]*classpath[[:space:]]*=[[:space:]]*||' | tr -d '"' | tr -d "'" || true)"
+if [[ -n "$SYSROOT_VAL" ]]; then
+    ORIG_JAR="${ORIG_JAR//\$\{SYSROOT\}/$SYSROOT_VAL}"
+fi
+ORIG_JAR="${ORIG_JAR:-$HOME/.android/cli/packs/1.1.17205650/apksim/lib/apksim/sysroot/system/framework/droidsim-bootstrap.jar}"
+if [[ ! -f "$ORIG_JAR" ]]; then
+    echo "Resolved droidsim-bootstrap.jar not found: $ORIG_JAR" >&2
+    exit 1
+fi
+
+echo "==> instance=$INSTANCE bootstrap=$ORIG_JAR"
+
+# Copy okhttp-shadow.jar into SYSROOT for PathClassLoader injection
+# (OkHttpShadowInject prepends it to the app PathClassLoader's dexElements).
+# Do NOT put it on boot_classpath: under imageless ART the boot CL half-loads it
+# and throws NoClassDefFoundError, which breaks parent-first delegation for app code.
+BOOT_CP_ARGS=()
+if [[ -f "$BUILD_DIR/okhttp-shadow.jar" && -n "$SYSROOT_VAL" && -d "$SYSROOT_VAL/system/framework" ]]; then
+    SHADOW_IN_SYSROOT="$SYSROOT_VAL/system/framework/apksim-okhttp-shadow.jar"
+    cp -f "$BUILD_DIR/okhttp-shadow.jar" "$SHADOW_IN_SYSROOT"
+    echo "==> okhttp-shadow: staged at $SHADOW_IN_SYSROOT (PathClassLoader injection)"
+elif [[ -f "$BUILD_DIR/okhttp-shadow.jar" ]]; then
+    SHADOW_IN_SYSROOT="$BUILD_DIR/okhttp-shadow.jar"
+    echo "==> okhttp-shadow: using $SHADOW_IN_SYSROOT (PathClassLoader injection)"
+else
+    echo "WARNING: okhttp-shadow.jar missing; pin bypass unavailable" >&2
+fi
+
+echo "==> Installing target APK: $APK ($PKG)"
+# Remove any previous install with a different signature (fresh keystore rebuilds).
+"$ENGINE" --config "$CONF" -- --uninstall "$PKG" >/dev/null 2>&1 || true
+"$ENGINE" --config "$CONF" -- --install "$APK"
+
+if [[ -d "$BUILD_DIR/stub-apks" ]]; then
+    for stub_apk in "$BUILD_DIR/stub-apks"/*.apk; do
+        [[ -f "$stub_apk" ]] || continue
+        stub_pkg="$(basename "$stub_apk" .apk)"
+        echo "==> Installing stub APK: $(basename "$stub_apk")"
+        "$ENGINE" --config "$CONF" -- --uninstall "$stub_pkg" >/dev/null 2>&1 || true
+        "$ENGINE" --config "$CONF" -- --install "$stub_apk"
+    done
+fi
+
+echo "==> Launching $PKG with shims on instance '$INSTANCE' (mode=$MODE)"
+if [[ ${#EXTRA_RUN_FLAGS[@]} -gt 0 ]]; then
+    echo "==> run flags: ${EXTRA_RUN_FLAGS[*]}"
+fi
+"$ENGINE" --config "$CONF" \
+    --set "classpath=${BUILD_DIR}/stubs.jar:${BUILD_DIR}/shim-core.jar:${ORIG_JAR}" \
+    ${BOOT_CP_ARGS[@]+"${BOOT_CP_ARGS[@]}"} \
+    --main com.apksim.shim.ShimMain \
+    --vm-option "-Dapksim.stubs.index=${BUILD_DIR}/apksim-stubs.json" \
+    --vm-option "-Dapksim.controls.path=${HOME}/.apksim/controls.json" \
+    --vm-option "-Dapksim.network.log=${HOME}/.apksim/network-log.jsonl" \
+    ${SHADOW_IN_SYSROOT:+--vm-option "-Dapksim.okhttp.shadow=${SHADOW_IN_SYSROOT}"} \
+    -- --run="$PKG" "${EXTRA_RUN_FLAGS[@]}"
