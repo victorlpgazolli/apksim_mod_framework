@@ -1,4 +1,4 @@
-# apksim-shims
+# apksim modification framework
 
 Build and runtime pipeline for Android service stubs (e.g. Play Billing, GMS) on **apksim**, without patching the engine binary.
 
