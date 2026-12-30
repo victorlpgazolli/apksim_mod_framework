@@ -148,7 +148,7 @@ Artifacts in `build/`:
 bash scripts/apksim-shim smoke build/test_app.apk
 
 # Interactive real app: host window stays open, stubs active
-bash scripts/apksim-shim run ~/projects/opensource/subterfuge/androidApp/build/intermediates/apk/debug/androidApp-debug.apk
+bash scripts/apksim-shim run build/test_app.apk
 
 # Same, with a dedicated instance and extra droidsim flags
 bash scripts/apksim-shim run path/to/app.apk com.example.app my-instance -- --activity=.MainActivity
